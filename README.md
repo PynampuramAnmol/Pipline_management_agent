@@ -30,7 +30,16 @@ cd frontend && npm install && npm run dev   # UI on http://localhost:5173
 Without a live snapshot the app shows mock sample data. "Refresh from Databricks" pulls runs through the Jobs API
 (GET only) and saves `data/live/runs_snapshot.json` (gitignored).
 
+## Dashboard flow
+1. Start `python server.py`, then `cd frontend && npm run dev`.
+2. Connect with a workspace URL and token, or upload `data/sample_upload.json`.
+3. Open **Run history** and click a failed run to see **RAG diagnosis**. Save the fix there and later similar failures show it.
+4. Optional: **Explain with local LLM** needs Ollama (`ollama pull llama3.2:3b`).
+
+On Netlify only the dashboard, upload and API connect work. RAG needs the Python server.
+
 ## API
+- `POST /api/databricks/connect`, `POST /api/rag/analyze`, `POST /api/rag/resolve`: used by the dashboard
 - `GET /api/runs`, `GET /api/summary`, `GET /api/stats`
 - `GET /api/report/{run_id}` returns JSON plus `markdown`
 - `GET /api/report/{run_id}/references`: custom-RAG reference documents for the run's error text (similar past docs, not a diagnosis)

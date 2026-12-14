@@ -4,7 +4,8 @@ import PipelinesTable from './PipelinesTable.jsx'
 import RunsList from './RunsList.jsx'
 import WorkspaceNav, { WorkspaceIcon } from './WorkspaceNav.jsx'
 import { parseUpload, summarizeWorkspace } from '../lib/workspace-data.js'
-import { formatDuration, formatRate } from '../lib/format.js'
+import RagPanel from './RagPanel.jsx'
+import { formatDuration, formatRate, isBad } from '../lib/format.js'
 
 const example = '[\n  {\n    "job_id": "orders",\n    "job_name": "Orders ingest",\n    "run_id": "run-1",\n    "status": "SUCCESS",\n    "start_time": "2026-10-29T08:00:00Z",\n    "duration_seconds": 120\n  }\n]'
 
@@ -44,16 +45,15 @@ export default function DatabricksWorkspace() {
   async function connect(event) {
     event.preventDefault(); setBusy(true); setError('')
     try {
-      const pending = fetch('/.netlify/functions/databricks', {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ host: host.trim(), token }), cache: 'no-store',
-      })
+      const options = { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ host: host.trim(), token }), cache: 'no-store' }
       setToken('')
-      const response = await pending
-      if (response.status === 404) throw new Error('The Databricks connection service is not deployed. Please try again after the site is redeployed, or use JSON upload.')
-      if (!response.headers.get('content-type')?.includes('application/json')) throw new Error('The connection service returned an unexpected response. Please try again after the site is redeployed, or use JSON upload.')
+      const isJson = r => r.headers.get('content-type')?.includes('application/json')
+      // Local run: Python API. Netlify deploy: serverless function.
+      let response = await fetch('/api/databricks/connect', options)
+      if (response.status === 404 || !isJson(response)) response = await fetch('/.netlify/functions/databricks', options)
+      if (response.status === 404 || !isJson(response)) throw new Error('The connection service is not running. Locally, start it with: python server.py')
       const result = await response.json()
-      if (!response.ok) throw new Error(result.error || 'Connection failed. Please try again.')
+      if (!response.ok) throw new Error(result.detail || result.error || 'Connection failed. Please try again.')
       applyData({ ...result, source: 'api' })
     } catch (err) {
       setError(err instanceof SyntaxError || err instanceof TypeError ? 'Connection unavailable. Please try again.' : err.message)
@@ -108,7 +108,7 @@ export default function DatabricksWorkspace() {
           {data.truncated && <p className="demo-notice">More records exist. Showing up to 100 jobs and 100 recent runs; metrics cover this snapshot only.</p>}
           {active === 'pipelines' && pipelines}
           {active === 'runs' && runs}
-          {selected && <div ref={reportRef} tabIndex={-1}><Card title={`Run details · ${selected.run_id}`} id="run-details" actions={<button className="btn btn-ghost" onClick={() => setSelected(null)}>Close details</button>}><div className="connection-form"><h3>{selected.job_name}</h3><StatusBadge status={selected.status} /><p>Recorded state message:</p><pre className="connection-error">{selected.error_message || 'No error message was recorded for this run.'}</pre></div></Card></div>}
+          {selected && <div ref={reportRef} tabIndex={-1}><Card title={`Run details · ${selected.run_id}`} id="run-details" actions={<button className="btn btn-ghost" onClick={() => setSelected(null)}>Close details</button>}><div className="connection-form"><h3>{selected.job_name}</h3><StatusBadge status={selected.status} /><p>Recorded state message:</p><pre className="connection-error">{selected.error_message || 'No error message was recorded for this run.'}</pre></div></Card>{isBad(selected.status) && <RagPanel key={selected.run_id} run={selected} />}</div>}
         </>}
       </main>
     </div>

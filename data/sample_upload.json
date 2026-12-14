@@ -1,0 +1,5 @@
+[
+  {"job_id": "j_orders", "job_name": "orders_ingest", "run_id": "s101", "status": "SUCCESS", "start_time": "2026-12-13T01:00:00Z", "duration_seconds": 250},
+  {"job_id": "j_orders", "job_name": "orders_ingest", "run_id": "s102", "status": "FAILED", "start_time": "2026-12-14T01:00:00Z", "duration_seconds": 95, "error_message": "AnalysisException: [UNRESOLVED_COLUMN.WITH_SUGGESTION] A column with name `order_total` cannot be resolved. Did you mean `order_amount`?"},
+  {"job_id": "j_sales", "job_name": "daily_sales", "run_id": "s103", "status": "FAILED", "start_time": "2026-12-14T02:00:00Z", "duration_seconds": 40, "error_message": "PERMISSION_DENIED: User does not have SELECT on table main.sales.orders"}
+]

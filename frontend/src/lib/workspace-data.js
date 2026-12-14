@@ -30,7 +30,7 @@ export function parseUpload(text, filename) {
     if (start_time && end_time && end_time < start_time) fail('end_time must follow start_time.')
     const duration = record.duration_seconds ?? (start_time && end_time ? (new Date(end_time) - new Date(start_time)) / 1000 : null)
     if (duration != null && (typeof duration !== 'number' || !Number.isFinite(duration) || duration < 0)) fail('duration_seconds must be a non-negative number.')
-    return { run_id, job_id: String(record.job_id), job_name: String(record.job_name || record.pipeline_name || `Job ${record.job_id}`), status: status.trim().toUpperCase().replace(/^TIMEDOUT$/, 'TIMED_OUT').replace(/^CANCELED$/, 'CANCELLED'), start_time, duration_seconds: duration, error_message: String(record.error_message || record.state?.state_message || '') }
+    return { run_id, job_id: String(record.job_id), job_name: String(record.job_name || record.pipeline_name || `Job ${record.job_id}`), status: status.trim().toUpperCase().replace(/^TIMEDOUT$/, 'TIMED_OUT').replace(/^CANCELED$/, 'CANCELLED'), start_time, duration_seconds: duration, error_message: String(record.error_message || (Array.isArray(record.tasks) && record.tasks.find(t => t?.error_message)?.error_message) || record.state?.state_message || '') }
   })
   return { source: 'upload', filename, fetched_at: new Date().toISOString(), jobs: [], runs, truncated: false }
 }
