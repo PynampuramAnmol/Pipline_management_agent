@@ -5,10 +5,12 @@ server.py - REST API bridge connecting Frontend (React/Lovable) to Databricks Mo
 from __future__ import annotations
 
 import os
+import re
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+from urllib.parse import urlparse
 
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
@@ -20,11 +22,11 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from src.app import CACHE_PATH, DEFAULT_DATA, DOC_DIR, _load_dotenv
-from src.generation.llm_client import OllamaClient
+from src.generation.llm_client import LLMError, OllamaClient
 from src.ingestion.chunker import chunk_document
 from src.ingestion.parser import Document, load_documents
 from src.monitoring.collector import load_mock_runs
-from src.monitoring.databricks_client import DatabricksClient
+from src.monitoring.databricks_client import DatabricksClient, DatabricksError
 from src.monitoring.formatting import fmt_duration, fmt_time
 from src.monitoring.live_collector import (
     SNAPSHOT_PATH,
@@ -96,10 +98,11 @@ def _format_run(r: RunRecord) -> dict[str, Any]:
 
 
 def _build_search_pipeline(documents: list[Document], runs: list[RunRecord]) -> Optional[RetrievalPipeline]:
-    if not documents or not runs:
+    if not documents:
         return None
     try:
-        embedder = load_embedder()
+        # Falls back to a lexical (word-overlap) embedder if the model cannot be downloaded/loaded.
+        embedder = load_embedder(allow_fallback=True)
         chunks = [c for d in documents for c in chunk_document(d)]
         try:
             cache = EmbeddingCache.load(CACHE_PATH, embedder.model_name, embedder.dim)
@@ -466,6 +469,7 @@ def handle_chat(req: ChatRequest):
                     }
             except Exception:
                 pass
+        raise HTTPException(status_code=500, detail=f"Chat failed: {exc}")
 
 # 5. Sample Data Upload, Processing Stages & Telemetry Staging
 class ProcessSampleRequest(BaseModel):
@@ -533,6 +537,120 @@ def apply_sample_data():
         "count": len(runs_data),
         "source": runs_data[0].source if runs_data else "mock",
     }
+
+
+# 6. Stateless endpoints used by the dashboard (API connect + RAG on any run)
+_WORKSPACE_HOST = re.compile(r"^(?:[a-z0-9-]+\.)+(?:cloud\.databricks\.com|azuredatabricks\.net|gcp\.databricks\.com)$", re.I)
+
+# Used only with the lexical fallback embedder, whose scores run much lower. Not calibrated.
+_LEXICAL = {"category_min_score": 0.30, "checks_min_score": 0.20, "novelty_max_score": 0.20}
+
+
+class ConnectRequest(BaseModel):
+    host: str
+    token: str
+
+
+@app.post("/api/databricks/connect")
+def databricks_connect(req: ConnectRequest):
+    """Read recent runs (GET only) with the caller's token. The token is not stored or logged."""
+    url = urlparse(req.host.strip())
+    if (url.scheme != "https" or not _WORKSPACE_HOST.match(url.netloc)
+            or url.path not in ("", "/") or url.query or url.fragment):
+        raise HTTPException(status_code=400, detail="Enter your HTTPS Databricks workspace URL without a path.")
+    token = req.token.strip()
+    if not token or len(token) > 4096 or "\n" in token or "\r" in token:
+        raise HTTPException(status_code=400, detail="Enter a valid Databricks personal access token.")
+    try:
+        client = DatabricksClient(f"https://{url.netloc}", token, max_retries=1)
+        collection = collect_live(client, max_runs=100, max_output_fetches=20)
+    except DatabricksError as exc:
+        status = exc.status if exc.status in (401, 403, 429) else 502
+        raise HTTPException(status_code=status, detail=str(exc).replace(token, "***"))
+    runs = []
+    for r in collection.runs:
+        item = _format_run(r)
+        item["job_name"] = r.job_name or f"Job {r.job_id}"
+        item["duration_seconds"] = r.duration_seconds
+        item["error_message"] = build_brief_report(r).to_dict()["failure"]["reason"] if r.error_message else ""
+        if r.result_state is ResultState.UNKNOWN and r.lifecycle_state:
+            item["status"] = r.lifecycle_state
+        runs.append(item)
+    return {"host": f"https://{url.netloc}", "fetched_at": collection.fetched_at.isoformat(),
+            "truncated": collection.truncated, "jobs": [], "runs": runs}
+
+
+class AnalyzeRequest(BaseModel):
+    run_id: str
+    job_id: str
+    job_name: str = "unnamed"
+    error_message: str = ""
+    explain: bool = False
+
+
+def _rag_for(run_id: str) -> RetrievalPipeline:
+    global search_pipeline
+    if search_pipeline is None:
+        search_pipeline = _build_search_pipeline(docs, runs_data)
+    if search_pipeline is None:
+        raise HTTPException(status_code=503, detail="Retrieval index could not be built. Check the server log.")
+    return RetrievalPipeline(search_pipeline.index, search_pipeline.embedder, known_run_ids=[run_id], min_score=0.5)
+
+
+def _explain(error: str, items: list[dict]) -> dict:
+    """Generation step: a local LLM answers from the retrieved documents only."""
+    if not items:
+        return {"text": None, "note": "No document matched, so the model was not asked."}
+    context = "\n\n".join(f"[{i['doc_id']}] {i['title']}\n{i['snippet']}" for i in items)
+    system = ("You diagnose data pipeline failures. Use only the error and reference documents given. "
+              "Cite document IDs in square brackets. Documents describe similar past cases, not this run. "
+              "If they do not cover the error, say so. Give a likely cause and checks, under 120 words.")
+    try:
+        client = llm_client or OllamaClient.from_env()
+        reply = client.generate(system, f"ERROR:\n{error[:2000]}\n\nREFERENCE DOCUMENTS:\n{context}")
+    except (LLMError, ValueError) as exc:
+        return {"text": None, "note": str(exc)}
+    return {"text": reply.text, "model": reply.model, "note": "Model-generated hypothesis. Verify before acting."}
+
+
+@app.post("/api/rag/analyze")
+def rag_analyze(req: AnalyzeRequest):
+    """Retrieve runbooks, past errors and saved fixes for one failed run's error text."""
+    error = req.error_message.strip()[:8000]
+    if not error:
+        return {"status": "no_error_text", "note": "No error text was recorded for this run, so nothing was searched."}
+    pipeline = _rag_for(req.run_id)
+    lexical = pipeline.index.model_name.startswith("hashing")
+    refs = find_references(pipeline, req.run_id, error, min_score=0.20 if lexical else None)
+    out = build_insights(pipeline, docs, req.run_id, error, th=_LEXICAL if lexical else None)
+    out["novelty"] = None  # needs job history, which this stateless call does not have
+    out["references"] = refs["items"]
+    out["resolutions"] = find_similar_resolutions(pipeline, docs, req.run_id, error,
+                                                  min_score=0.50 if lexical else None)
+    out["saved_fix"] = get_resolution(docs, req.run_id)
+    out["model"] = pipeline.index.model_name
+    out["lexical_fallback"] = lexical
+    if req.explain:
+        out["explanation"] = _explain(error, refs["items"])
+    return out
+
+
+class SaveFixRequest(BaseModel):
+    run_id: str
+    job_id: str
+    job_name: str = "unnamed"
+    error_message: str
+    note: str
+
+
+@app.post("/api/rag/resolve")
+def rag_resolve(req: SaveFixRequest):
+    try:
+        save_resolution(RES_DIR, req.run_id, req.job_id, req.job_name, req.error_message, req.note)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    _reload_docs()
+    return {"saved_fix": get_resolution(docs, req.run_id)}
 
 
 if __name__ == "__main__":
